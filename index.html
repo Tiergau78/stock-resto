@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stock cuisine</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon-192.png">
+<meta name="theme-color" content="#0f3d4c">
+<style>
+:root{--bg:#e9eff1;--card:#fff;--ink:#0d262e;--mute:#4c646c;--line:#b7c7cc;--brand:#0f3d4c}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.4 Roboto,system-ui,sans-serif}
+button,input,select{font:inherit;color:inherit;min-height:48px;border:2px solid var(--line);border-radius:8px;background:var(--card);padding:0 12px}
+button{font-weight:600;cursor:pointer}
+button.on,.pri{background:var(--brand);border-color:var(--brand);color:#fff}
+.bad{color:#a3150f;border-color:#a3150f}
+:focus-visible{outline:3px solid #1479d1}
+nav{position:sticky;top:0;z-index:2;display:flex;gap:6px;padding:8px;background:var(--brand)}
+nav button{flex:1;min-height:56px;background:transparent;border-color:#6d929e;color:#fff}
+nav button.on{background:#fff;color:var(--brand)}
+main{padding:12px}
+.bar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.bar input[type=search]{flex:1;min-width:180px}
+table{width:100%;border-collapse:collapse;background:var(--card)}
+th,td{border:1px solid var(--line);padding:5px;text-align:left}
+th{background:#d5e1e5}
+th button{border:0;background:none;padding:0;width:100%;text-align:left}
+td input{width:88px;text-align:right;font-weight:700}
+.step{display:flex;gap:4px}.step button{min-width:48px;padding:0 6px}
+tr.r{background:#ffdcd8}tr.o{background:#ffedc2}tr.g{background:#e0f4e3}
+.st{font-weight:700;white-space:nowrap}.r .st{color:#a3150f}.o .st{color:#7a4a00}.g .st{color:#14622a}
+h2{margin:18px 0 6px;font-size:20px}
+.chk{display:flex;align-items:center;gap:8px;min-height:48px}.chk input{width:28px;min-height:28px}
+dialog{border:2px solid var(--brand);border-radius:12px;width:min(480px,94vw);padding:16px}
+dialog label{display:block;margin-bottom:10px}dialog label>*{display:block;width:100%}
+#msg{position:fixed;bottom:12px;left:12px;right:12px;background:var(--ink);color:#fff;padding:14px;border-radius:8px;text-align:center}
+@media(max-width:999px){
+ thead tr{display:flex;flex-wrap:wrap}thead th{flex:1}th.nos{display:none}
+ table,tbody,thead{display:block}
+ tbody tr{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;padding:8px;border-bottom:3px solid var(--line)}
+ td{border:0}td:before{content:attr(data-l);display:block;font-size:14px;color:var(--mute)}
+ td.wide{grid-column:span 2}
+}
+@media(max-width:600px){tbody tr{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<nav id="nav"></nav>
+<main id="main"></main>
+<dialog id="dlg"></dialog>
+<div id="msg" role="status" hidden></div>
+<input type="file" id="file" accept=".json,.csv" hidden>
+<script>
+'use strict';
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const uid=()=>Date.now().toString(36)+Math.random().toString(36).slice(2,8);
+const CATS=['Fruits & Légumes','Viandes & Volailles','Marée','Produits laitiers','Sec','Boissons','Emballages'];
+const UNITS=['kg','L','pièce','carton','boîte','sac','bouteille'];
+const empty=()=>({cats:[...CATS],defs:{seuil:2,cible:''},items:[],order:{}});
+let S=empty(),tab='inv',F={cat:'',q:'',al:false,sort:'nom',dir:1},withWatch=false,db=null,timer;
+
+/* Stockage : IndexedDB, repli LocalStorage */
+const req=r=>new Promise((ok,ko)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>ko(r.error)});
+const store=m=>db.transaction('s',m).objectStore('s');
+async function load(){
+ try{const o=indexedDB.open('stockresto',1);o.onupgradeneeded=()=>o.result.createObjectStore('s');db=await req(o)}catch(e){db=null}
+ let a,b;
+ try{if(db)a=await req(store('readonly').get('state'))}catch(e){}
+ try{b=JSON.parse(localStorage.getItem('stockresto'))}catch(e){}
+ const best=[a,b].filter(Boolean).sort((x,y)=>(y.t||0)-(x.t||0))[0];
+ if(best)S=best;
+}
+const fallback=()=>{try{localStorage.setItem('stockresto',JSON.stringify(S))}catch(e){toast('Échec de sauvegarde : exportez vos données en JSON')}};
+function write(){
+ clearTimeout(timer);S.t=Date.now();
+ if(!db)return fallback();
+ try{const tx=db.transaction('s','readwrite');tx.objectStore('s').put(S,'state');tx.onerror=tx.onabort=fallback}catch(e){fallback()}
+}
+const save=()=>{clearTimeout(timer);timer=setTimeout(write,200)};
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&S.t!==undefined||document.hidden&&S.items.length)write()});
+
+/* Métier */
+const num=v=>{const n=parseFloat(String(v??'').replace(/\s/g,'').replace(',','.'));return isFinite(n)&&n>=0?Math.round(n*1000)/1000:null};
+const fr=n=>n===null||n===''||n===undefined?'':String(n).replace('.',',');
+const status=i=>i.stock<i.seuil?'r':i.stock<=i.seuil*1.2+1e-9?'o':'g';
+const LABEL={r:'Urgent',o:'À surveiller',g:'OK'};
+const stepOf=u=>/^(kg|l)$/i.test(u)?.5:1;
+const qty=i=>{const o=S.order[i.id];if(o&&o.q!==undefined)return o.q;return i.cible===null?null:Math.max(0,Math.round((i.cible-i.stock)*1000)/1000)};
+const find=id=>S.items.find(i=>i.id===id);
+const toast=t=>{const m=$('#msg');m.textContent=t;m.hidden=false;clearTimeout(m.t);m.t=setTimeout(()=>m.hidden=true,3000)};
+const opts=(list,v)=>list.map(x=>`<option ${x===v?'selected':''}>${esc(x)}</option>`).join('');
+const btn=(a,t,c='')=>`<button type="button" data-a="${a}" class="${c}">${t}</button>`;
+
+/* Affichage */
+function visible(){
+ const rank={r:0,o:1,g:2},q=F.q.toLowerCase();
+ return S.items.filter(i=>(F.cat==='@arch'?i.arch:!i.arch&&(!F.cat||i.cat===F.cat))&&i.nom.toLowerCase().includes(q)&&(!F.al||status(i)!=='g'))
+ .sort((a,b)=>F.dir*((F.sort==='stock'?a.stock-b.stock:F.sort==='st'?rank[status(a)]-rank[status(b)]:0)||a.nom.localeCompare(b.nom,'fr')));
+}
+const field=(i,k,label)=>`<input inputmode="decimal" data-f="${k}" value="${fr(i[k])}" aria-label="${label} ${esc(i.nom)}">`;
+function row(i){
+ const s=status(i),d=fr(stepOf(i.unite));
+ return `<tr class="${s}" data-id="${i.id}"><td class="wide" data-l="Produit"><b>${esc(i.nom)}</b></td><td data-l="Catégorie">${esc(i.cat)}</td><td data-l="Unité">${esc(i.unite)}</td>
+<td class="wide" data-l="Stock actuel"><div class="step"><button data-a="minus" aria-label="Retirer ${d}">−${d}</button>${field(i,'stock','Stock')}<button data-a="plus" aria-label="Ajouter ${d}">+${d}</button></div></td>
+<td data-l="Seuil critique">${field(i,'seuil','Seuil')}</td><td data-l="Stock cible">${field(i,'cible','Cible')}</td><td data-l="Statut" class="st">${LABEL[s]}</td><td>${btn('edit','Modifier')}</td></tr>`;
+}
+const rows=()=>visible().map(row).join('')||'<tr><td colspan="9">Aucun produit ici. Ajoutez-en un, ou chargez la démo dans Catégories & Paramètres.</td></tr>';
+const head=(k,t)=>`<th><button data-sort="${k}">${t} ${F.sort===k?(F.dir>0?'▲':'▼'):'↕'}</button></th>`;
+const toOrder=()=>S.items.filter(i=>!i.arch&&(i.stock<=i.seuil||withWatch&&status(i)==='o')).sort((a,b)=>a.cat.localeCompare(b.cat,'fr')||a.nom.localeCompare(b.nom,'fr'));
+function render(){
+ $('#nav').innerHTML=[['inv','Inventaire'],['cmd',`À commander (${S.items.filter(i=>!i.arch&&i.stock<=i.seuil).length})`],['set','Catégories & Paramètres']].map(([k,t])=>`<button data-tab="${k}" class="${tab===k?'on':''}">${t}</button>`).join('');
+ let h='';
+ if(tab==='inv')h=`<div class="bar"><select id="cat" aria-label="Catégorie"><option value="">Toutes les catégories</option>${opts(S.cats,F.cat)}<option value="@arch" ${F.cat==='@arch'?'selected':''}>Produits archivés</option></select>
+<input type="search" id="q" placeholder="Rechercher un produit" value="${esc(F.q)}">${btn('all','Tous',F.al?'':'on')}${btn('alerts','Alertes uniquement',F.al?'on':'')}${btn('add','Ajouter un produit','pri')}</div>
+<table><thead><tr>${head('nom','Produit')}<th class="nos">Catégorie</th><th class="nos">Unité</th>${head('stock','Stock actuel')}<th class="nos">Seuil critique</th><th class="nos">Stock cible</th>${head('st','Statut')}<th class="nos"></th></tr></thead><tbody id="tb">${rows()}</tbody></table>`;
+ else if(tab==='cmd'){
+  const list=toOrder();let last;
+  h=`<div class="bar"><label class="chk"><input type="checkbox" id="watch" ${withWatch?'checked':''}>Inclure « À surveiller »</label>${btn('copy','Copier le récapitulatif texte','pri')}${btn('ordercsv','Exporter la commande en CSV')}</div><p>Si des articles sont cochés, seuls ceux-là sont copiés ou exportés. Sinon, toute la liste.</p>`;
+  for(const i of list){
+   if(i.cat!==last){h+=(last?'</tbody></table>':'')+`<h2>${esc(i.cat)}</h2><table><tbody>`;last=i.cat}
+   h+=`<tr class="${status(i)}" data-id="${i.id}"><td class="wide" data-l="Produit"><b>${esc(i.nom)}</b></td><td data-l="Unité">${esc(i.unite)}</td><td data-l="Stock actuel">${fr(i.stock)}</td><td data-l="Seuil critique">${fr(i.seuil)}</td><td data-l="Quantité à commander"><input inputmode="decimal" data-f="q" value="${fr(qty(i))}" placeholder="?"></td><td class="wide"><label class="chk"><input type="checkbox" data-f="done" ${S.order[i.id]?.done?'checked':''}>Ajouté au bon de commande</label></td></tr>`;
+  }
+  h+=list.length?'</tbody></table>':'<p><b>Rien à commander pour le moment.</b></p>';
+ }else h=`<h2>Catégories</h2>${S.cats.map((c,n)=>`<div class="bar" data-n="${n}"><b class="chk" style="flex:1">${esc(c)}</b>${btn('rencat','Renommer')}${btn('delcat','Supprimer','bad')}</div>`).join('')}
+<div class="bar"><input id="newcat" placeholder="Nouvelle catégorie">${btn('addcat','Ajouter la catégorie')}</div>
+<h2>Valeurs par défaut des nouveaux produits</h2><div class="bar"><label>Seuil critique <input id="dseuil" inputmode="decimal" value="${fr(S.defs.seuil)}"></label><label>Stock cible <input id="dcible" inputmode="decimal" value="${fr(S.defs.cible)}"></label></div>
+<h2>Sauvegarde et transfert</h2><div class="bar">${btn('json','Exporter JSON','pri')}${btn('csv','Exporter CSV')}${btn('import','Importer CSV / JSON')}</div><p>Le JSON conserve tout. Le CSV ne contient que les produits.</p>
+<h2>Essais</h2><div class="bar">${btn('demo','Charger un jeu de démo')}${btn('reset','Réinitialiser','bad')}</div>`;
+ $('#main').innerHTML=h;
+}
+
+/* Fiche produit */
+function edit(i){
+ const n=i||{nom:'',cat:S.cats.includes(F.cat)?F.cat:S.cats[0],unite:'kg',stock:0,seuil:S.defs.seuil,cible:num(S.defs.cible)};
+ const d=$('#dlg');
+ d.innerHTML=`<form method="dialog"><h2>${i?'Modifier le produit':'Ajouter un produit'}</h2><label>Nom<input name="nom" required value="${esc(n.nom)}"></label><label>Catégorie<select name="cat">${opts(S.cats,n.cat)}</select></label><label>Unité<input name="unite" list="units" required value="${esc(n.unite)}"><datalist id="units">${opts(UNITS)}</datalist></label>
+${['stock','seuil','cible'].map((k,x)=>`<label>${['Stock actuel','Seuil critique','Stock cible (facultatif)'][x]}<input name="${k}" inputmode="decimal" value="${fr(n[k])}"></label>`).join('')}
+<div class="bar"><button class="pri" value="ok">Enregistrer</button><button value="" formnovalidate>Annuler</button>${i?`<button value="arch" formnovalidate>${i.arch?'Restaurer':'Archiver'}</button><button class="bad" value="del" formnovalidate>Supprimer</button>`:''}</div></form>`;
+ d.returnValue='';
+ d.onclose=()=>{
+  const v=d.returnValue,f=d.querySelector('form').elements;
+  if(v==='ok'&&f.nom.value.trim()){
+   const o={nom:f.nom.value.trim(),cat:f.cat.value,unite:f.unite.value.trim(),stock:num(f.stock.value)??0,seuil:num(f.seuil.value)??0,cible:num(f.cible.value)};
+   if(i){delete S.order[i.id];Object.assign(i,o)}else S.items.push({id:uid(),arch:false,...o});
+  }else if(v==='arch'&&confirm((i.arch?'Restaurer « ':'Archiver « ')+i.nom+' » ?'))i.arch=!i.arch;
+  else if(v==='del'&&confirm('Supprimer définitivement « '+i.nom+' » ?'))S.items=S.items.filter(x=>x!==i);
+  else return;
+  save();render();
+ };
+ d.showModal();
+}
+
+/* Import / export */
+function download(name,text,type){
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);
+}
+const day=()=>new Date().toLocaleDateString('fr-CA');
+const cell=v=>{let s=String(v??'');if(/^[=+\-@]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'};
+const csv=rows=>'\ufeff'+rows.map(r=>r.map(cell).join(';')).join('\r\n');
+const COLS=['Produit','Catégorie','Unité','Stock actuel','Seuil critique','Stock cible','Archivé'];
+function parseCSV(t){
+ t=t.replace(/^\ufeff/,'');
+ const sep=t.split('\n')[0].includes(';')?';':',',out=[];let r=[],c='',q=false;
+ for(let k=0;k<t.length;k++){
+  const x=t[k];
+  if(q){if(x!=='"')c+=x;else if(t[k+1]==='"'){c+='"';k++}else q=false}
+  else if(x==='"'&&!c)q=true;
+  else if(x===sep){r.push(c);c=''}
+  else if(x==='\n'){r.push(c);out.push(r);r=[];c=''}
+  else if(x!=='\r')c+=x;
+ }
+ if(c||r.length){r.push(c);out.push(r)}
+ return out.filter(l=>l.some(v=>v.trim()));
+}
+function clean(data){
+ const seen=new Set();
+ const items=data.items.map((x,n)=>{
+  const nom=String(x.nom??'').trim(),stock=num(x.stock),seuil=num(x.seuil);
+  if(!nom||stock===null||seuil===null)throw Error(`produit n° ${n+1} : nom, stock ou seuil invalide`);
+  let id=String(x.id||'').replace(/\W/g,'')||uid();if(seen.has(id))id=uid();seen.add(id);
+  return{id,nom,cat:String(x.cat||'Sec').trim(),unite:String(x.unite||'pièce').trim(),stock,seuil,cible:num(x.cible),arch:x.arch===true||x.arch==='oui'};
+ });
+ const cats=[...new Set([...(data.cats||S.cats).map(String),...items.map(i=>i.cat)])];
+ const order={};
+ for(const i of items){const o=data.order?.[i.id];if(o)order[i.id]={done:!!o.done,...(o.q!==undefined&&{q:num(o.q)})}}
+ return{cats,items,order,defs:data.defs?{seuil:num(data.defs.seuil)??2,cible:num(data.defs.cible)??''}:S.defs};
+}
+$('#file').onchange=async e=>{
+ const f=e.target.files[0];e.target.value='';if(!f)return;
+ try{
+  const t=await f.text();let data;
+  if(/\.json$/i.test(f.name)||t.trim()[0]==='{')data=JSON.parse(t);
+  else{
+   const [h,...l]=parseCSV(t),ix=COLS.map(c=>h.findIndex(x=>x.trim().toLowerCase()===c.toLowerCase()));
+   if([0,3,4].some(k=>ix[k]<0))throw Error('colonnes Produit, Stock actuel et Seuil critique requises');
+   const K=['nom','cat','unite','stock','seuil','cible','arch'];
+   data={items:l.map(r=>Object.fromEntries(K.map((k,n)=>[k,(r[ix[n]]??'').replace(/^'(?=[=+\-@])/,'')])))};
+  }
+  const next=clean(data);
+  const d=$('#dlg');
+  d.innerHTML=`<form method="dialog"><h2>Aperçu de l’import</h2><p><b>${next.items.length} produits</b> dans le fichier. Ils remplaceront les ${S.items.length} produits actuels.</p><ul>${next.items.slice(0,8).map(i=>`<li>${esc(i.nom)} : ${fr(i.stock)} ${esc(i.unite)}</li>`).join('')}</ul><div class="bar"><button value="">Annuler</button><button class="pri" value="ok">Remplacer l’inventaire</button></div></form>`;
+  d.returnValue='';
+  d.onclose=()=>{if(d.returnValue==='ok'){S=next;save();render();toast('Inventaire importé')}};
+  d.showModal();
+ }catch(err){alert('Import impossible : '+err.message)}
+};
+
+/* Démo */
+function demo(){
+ const l=[['Tomates',0,'kg',3,5,15],['Pommes de terre',0,'kg',24,10,40],['Filet de poulet',1,'kg',6,5,15],['Entrecôte',1,'kg',12,4,14],['Saumon',2,'kg',1.5,3,8],['Crème liquide',3,'L',5,5,18],['Beurre',3,'kg',7,2,8],['Farine T55',4,'kg',30,10,50],['Eau pétillante',5,'bouteille',20,24,96],['Boîtes à emporter',6,'carton',3,2,6]];
+ return{cats:[...CATS],defs:{seuil:2,cible:''},order:{},items:l.map(([nom,c,unite,stock,seuil,cible])=>({id:uid(),nom,cat:CATS[c],unite,stock,seuil,cible,arch:false}))};
+}
+
+/* Actions */
+const picked=()=>{const l=toOrder(),c=l.filter(i=>S.order[i.id]?.done);return c.length?c:l};
+async function copy(){
+ let t='Commande du '+new Date().toLocaleDateString('fr-FR')+'\n',last;
+ for(const i of picked()){if(i.cat!==last){t+='\n'+i.cat+'\n';last=i.cat}t+=`- ${i.nom} : ${qty(i)===null?'quantité à préciser':fr(qty(i))+' '+i.unite}\n`}
+ try{await navigator.clipboard.writeText(t)}catch(e){const a=document.createElement('textarea');a.value=t;document.body.append(a);a.select();const ok=document.execCommand('copy');a.remove();if(!ok)return toast('Copie impossible sur cet appareil')}
+ toast('Récapitulatif copié');
+}
+const A={
+ add:()=>edit(),all:()=>{F.al=false},alerts:()=>{F.al=true},copy,
+ ordercsv:()=>download(`commande-${day()}.csv`,csv([['Catégorie','Produit','Unité','Stock actuel','Seuil critique','Quantité à commander'],...picked().map(i=>[i.cat,i.nom,i.unite,fr(i.stock),fr(i.seuil),fr(qty(i))])]),'text/csv'),
+ json:()=>download(`stock-${day()}.json`,JSON.stringify(S,null,1),'application/json'),
+ csv:()=>download(`stock-${day()}.csv`,csv([COLS,...S.items.map(i=>[i.nom,i.cat,i.unite,fr(i.stock),fr(i.seuil),fr(i.cible),i.arch?'oui':'non'])]),'text/csv'),
+ import:()=>$('#file').click(),
+ addcat:()=>{const v=$('#newcat').value.trim();if(v&&!S.cats.includes(v)){S.cats.push(v);save()}},
+ rencat:n=>{const old=S.cats[n],v=prompt('Nouveau nom',old)?.trim();if(v&&!S.cats.includes(v)){S.cats[n]=v;S.items.forEach(i=>{if(i.cat===old)i.cat=v});if(F.cat===old)F.cat=v;save()}},
+ delcat:n=>{const c=S.cats[n];if(S.items.some(i=>i.cat===c))return toast('Catégorie utilisée : déplacez d’abord ses produits (archivés compris)');if(S.cats.length>1&&confirm('Supprimer « '+c+' » ?')){S.cats.splice(n,1);if(F.cat===c)F.cat='';save()}},
+ demo:()=>replace(demo(),'Remplacer toutes les données par la démo ?'),
+ reset:()=>replace(empty(),'Effacer tous les produits et réglages ?')
+};
+function replace(next,q){if(confirm(q)&&confirm('Dernière confirmation : les données actuelles seront perdues. Continuer ?')){S=next;F.cat='';save();toast('Terminé')}}
+
+document.addEventListener('click',e=>{
+ const b=e.target.closest('button');if(!b||b.closest('dialog'))return;
+ const {a,tab:t,sort}=b.dataset,id=b.closest('[data-id]')?.dataset.id;
+ if(t)tab=t;
+ else if(sort){F.dir=F.sort===sort?-F.dir:1;F.sort=sort}
+ else if(a==='edit')return edit(find(id));
+ else if(a==='plus'||a==='minus'){const i=find(id);i.stock=Math.max(0,Math.round((i.stock+(a==='plus'?1:-1)*stepOf(i.unite))*1000)/1000);delete S.order[id];save();return refresh(b.closest('tr'),i)}
+ else if(a)A[a](b.closest('[data-n]')?.dataset.n|0);
+ else return;
+ if(a!=='add'&&a!=='copy')render();
+});
+/* Met à jour la ligne sur place pour ne pas la faire sauter sous le doigt */
+function refresh(tr,i){
+ const s=status(i);tr.className=s;tr.querySelector('.st').textContent=LABEL[s];
+ for(const k of['stock','seuil','cible'])tr.querySelector(`[data-f=${k}]`).value=fr(i[k]);
+ $('[data-tab=cmd]').textContent=`À commander (${S.items.filter(x=>!x.arch&&x.stock<=x.seuil).length})`;
+}
+document.addEventListener('input',e=>{if(e.target.id==='q'){F.q=e.target.value;$('#tb').innerHTML=rows()}});
+document.addEventListener('change',e=>{
+ const el=e.target,f=el.dataset.f;
+ if(el.id==='cat'){F.cat=el.value;return render()}
+ if(el.id==='watch'){withWatch=el.checked;return render()}
+ if(el.id==='dseuil'){S.defs.seuil=num(el.value)??S.defs.seuil;el.value=fr(S.defs.seuil);return save()}
+ if(el.id==='dcible'){S.defs.cible=num(el.value)??'';return save()}
+ if(!f)return;
+ const tr=el.closest('[data-id]'),i=find(tr.dataset.id),v=num(el.value);
+ if(f==='done')(S.order[i.id]??={}).done=el.checked;
+ else if(f==='q')(S.order[i.id]??={}).q=v;
+ else{
+  if(v===null&&!(f==='cible'&&!el.value.trim())){el.value=fr(i[f]);return toast('Saisissez un nombre positif')}
+  i[f]=v;delete S.order[i.id];refresh(tr,i);
+ }
+ save();
+});
+document.addEventListener('focusin',e=>{if(e.target.inputMode==='decimal')e.target.select()});
+
+load().then(()=>{render();navigator.storage?.persist?.()});
+if('serviceWorker' in navigator&&location.protocol.startsWith('http'))navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
